@@ -119,13 +119,50 @@ async function sheetsFetch<T>(
   return (await response.json()) as T;
 }
 
+const USERS_HEADERS = [
+  'username',
+  'passwordHash',
+  'displayName',
+  'role',
+  'status',
+  'createdAt',
+] as const;
+
 /**
- * Creates a brand-new standard Google Spreadsheet configured with the Tasks sheet and header row.
+ * Creates a brand-new standard Google Spreadsheet configured with the Tasks sheet
+ * and (when studentId is provided) the ${StudentId}_users authentication tab.
  */
 export async function createStandardSpreadsheet(
   accessToken: string,
-  title = 'SheetTask 待辦事項清單'
+  title = 'SheetTask 待辦事項清單',
+  studentId?: string
 ): Promise<SpreadsheetMeta> {
+  const cleanStudentId = studentId?.trim();
+  const usersTabTitle = cleanStudentId ? `${cleanStudentId}_users` : null;
+
+  const sheetsSpec = [
+    {
+      properties: {
+        title: DEFAULT_TAB_TITLE,
+        gridProperties: {
+          frozenRowCount: 1,
+        },
+      },
+    },
+    ...(usersTabTitle
+      ? [
+          {
+            properties: {
+              title: usersTabTitle,
+              gridProperties: {
+                frozenRowCount: 1,
+              },
+            },
+          },
+        ]
+      : []),
+  ];
+
   const created = await sheetsFetch<{
     spreadsheetId: string;
     spreadsheetUrl: string;
@@ -137,22 +174,20 @@ export async function createStandardSpreadsheet(
       properties: {
         title,
       },
-      sheets: [
-        {
-          properties: {
-            title: DEFAULT_TAB_TITLE,
-            gridProperties: {
-              frozenRowCount: 1,
-            },
-          },
-        },
-      ],
+      sheets: sheetsSpec,
     }),
   });
 
-  const firstSheet = created.sheets?.[0]?.properties;
-  const sheetId = firstSheet?.sheetId ?? 0;
-  const sheetTitle = firstSheet?.title ?? DEFAULT_TAB_TITLE;
+  const tasksSheet =
+    created.sheets?.find((s) => s.properties?.title === DEFAULT_TAB_TITLE)
+      ?.properties ?? created.sheets?.[0]?.properties;
+  const usersSheet = usersTabTitle
+    ? created.sheets?.find((s) => s.properties?.title === usersTabTitle)
+        ?.properties
+    : undefined;
+
+  const sheetId = tasksSheet?.sheetId ?? 0;
+  const sheetTitle = tasksSheet?.title ?? DEFAULT_TAB_TITLE;
 
   const meta: SpreadsheetMeta = {
     spreadsheetId: created.spreadsheetId,
@@ -162,36 +197,80 @@ export async function createStandardSpreadsheet(
     sheetId,
   };
 
-  // Write standardized header row A1:I1
+  // Write standardized Tasks header row A1:I1
   await writeHeaderRow(accessToken, meta);
 
-  // Format header row bold + light background + sensible column widths
+  // If ${StudentId}_users tab was created, write its header row A1:F1
+  if (usersTabTitle) {
+    const usersRange = encodeURIComponent(
+      `${escapeSheetTitle(usersTabTitle)}!A1:F1`
+    );
+    await sheetsFetch(
+      `${SHEETS_BASE_URL}/${encodeURIComponent(
+        meta.spreadsheetId
+      )}/values/${usersRange}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          range: `${escapeSheetTitle(usersTabTitle)}!A1:F1`,
+          majorDimension: 'ROWS',
+          values: [[...USERS_HEADERS]],
+        }),
+      }
+    );
+  }
+
+  // Format header rows bold + light background
+  const formatRequests: Array<Record<string, unknown>> = [
+    {
+      repeatCell: {
+        range: {
+          sheetId: meta.sheetId,
+          startRowIndex: 0,
+          endRowIndex: 1,
+          startColumnIndex: 0,
+          endColumnIndex: SHEET_HEADERS.length,
+        },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: { red: 0.94, green: 0.97, blue: 0.97 },
+            textFormat: { bold: true },
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,textFormat)',
+      },
+    },
+  ];
+
+  if (usersSheet?.sheetId !== undefined) {
+    formatRequests.push({
+      repeatCell: {
+        range: {
+          sheetId: usersSheet.sheetId,
+          startRowIndex: 0,
+          endRowIndex: 1,
+          startColumnIndex: 0,
+          endColumnIndex: USERS_HEADERS.length,
+        },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: { red: 0.94, green: 0.97, blue: 0.97 },
+            textFormat: { bold: true },
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,textFormat)',
+      },
+    });
+  }
+
   await sheetsFetch(
     `${SHEETS_BASE_URL}/${encodeURIComponent(meta.spreadsheetId)}:batchUpdate`,
     accessToken,
     {
       method: 'POST',
       body: JSON.stringify({
-        requests: [
-          {
-            repeatCell: {
-              range: {
-                sheetId: meta.sheetId,
-                startRowIndex: 0,
-                endRowIndex: 1,
-                startColumnIndex: 0,
-                endColumnIndex: SHEET_HEADERS.length,
-              },
-              cell: {
-                userEnteredFormat: {
-                  backgroundColor: { red: 0.94, green: 0.97, blue: 0.97 },
-                  textFormat: { bold: true },
-                },
-              },
-              fields: 'userEnteredFormat(backgroundColor,textFormat)',
-            },
-          },
-        ],
+        requests: formatRequests,
       }),
     }
   );

@@ -71,6 +71,15 @@ export interface LocalWorkspaceState {
   lastSyncedAt: string | null;
 }
 
+export interface AppUserSession {
+  username: string;
+  displayName: string;
+  role: string;
+  studentId: string;
+  spreadsheetId: string;
+  usersTabTitle: string;
+}
+
 export type NavView = 'active' | 'today' | 'completed' | 'trash' | 'quarantine';
 
 export type SortOption = 'dueDate' | 'priority' | 'updatedAt';

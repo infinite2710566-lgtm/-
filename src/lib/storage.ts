@@ -1,6 +1,7 @@
-import { LocalWorkspaceState } from '../types/todo';
+import { LocalWorkspaceState, SpreadsheetMeta } from '../types/todo';
 
-const STORAGE_PREFIX = 'sheettask_workspace_v1_';
+const WORKSPACE_PREFIX = 'sheettask_workspace_v2_';
+const PREFS_PREFIX = 'sheettask_conn_prefs_v1_';
 
 export const EMPTY_WORKSPACE_STATE: LocalWorkspaceState = {
   tasks: [],
@@ -10,13 +11,30 @@ export const EMPTY_WORKSPACE_STATE: LocalWorkspaceState = {
   lastSyncedAt: null,
 };
 
-function getStorageKey(userEmail: string): string {
-  return `${STORAGE_PREFIX}${userEmail.trim().toLowerCase()}`;
+export interface AuthConnectionPrefs {
+  studentId: string;
+  spreadsheet: SpreadsheetMeta | null;
 }
 
-export function loadWorkspaceState(userEmail: string): LocalWorkspaceState {
+function getWorkspaceKey(scopeKey: string): string {
+  return `${WORKSPACE_PREFIX}${scopeKey.trim().toLowerCase()}`;
+}
+
+function getPrefsKey(googleEmail: string): string {
+  return `${PREFS_PREFIX}${googleEmail.trim().toLowerCase()}`;
+}
+
+export function buildUserWorkspaceScopeKey(params: {
+  spreadsheetId: string;
+  studentId: string;
+  username: string;
+}): string {
+  return `${params.spreadsheetId}__${params.studentId}__${params.username}`;
+}
+
+export function loadWorkspaceState(scopeKey: string): LocalWorkspaceState {
   try {
-    const raw = window.localStorage.getItem(getStorageKey(userEmail));
+    const raw = window.localStorage.getItem(getWorkspaceKey(scopeKey));
     if (!raw) {
       return { ...EMPTY_WORKSPACE_STATE };
     }
@@ -30,7 +48,8 @@ export function loadWorkspaceState(userEmail: string): LocalWorkspaceState {
       quarantinedRows: Array.isArray(parsed.quarantinedRows)
         ? parsed.quarantinedRows
         : [],
-      lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : null,
+      lastSyncedAt:
+        typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : null,
     };
   } catch {
     return { ...EMPTY_WORKSPACE_STATE };
@@ -38,12 +57,49 @@ export function loadWorkspaceState(userEmail: string): LocalWorkspaceState {
 }
 
 export function saveWorkspaceState(
-  userEmail: string,
+  scopeKey: string,
   state: LocalWorkspaceState
 ): void {
   try {
-    window.localStorage.setItem(getStorageKey(userEmail), JSON.stringify(state));
+    window.localStorage.setItem(
+      getWorkspaceKey(scopeKey),
+      JSON.stringify(state)
+    );
   } catch (err) {
     console.error('Failed to persist offline workspace state:', err);
+  }
+}
+
+export function loadAuthConnectionPrefs(
+  googleEmail: string
+): AuthConnectionPrefs {
+  const defaultStudentId =
+    (import.meta.env.VITE_STUDENT_ID as string | undefined)?.trim() ?? '';
+  try {
+    const raw = window.localStorage.getItem(getPrefsKey(googleEmail));
+    if (!raw) {
+      return { studentId: defaultStudentId, spreadsheet: null };
+    }
+    const parsed = JSON.parse(raw) as Partial<AuthConnectionPrefs>;
+    return {
+      studentId:
+        typeof parsed.studentId === 'string'
+          ? parsed.studentId
+          : defaultStudentId,
+      spreadsheet: parsed.spreadsheet ?? null,
+    };
+  } catch {
+    return { studentId: defaultStudentId, spreadsheet: null };
+  }
+}
+
+export function saveAuthConnectionPrefs(
+  googleEmail: string,
+  prefs: AuthConnectionPrefs
+): void {
+  try {
+    window.localStorage.setItem(getPrefsKey(googleEmail), JSON.stringify(prefs));
+  } catch (err) {
+    console.error('Failed to save spreadsheet connection preferences:', err);
   }
 }

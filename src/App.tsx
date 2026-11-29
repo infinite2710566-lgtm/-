@@ -7,6 +7,7 @@ import {
   Calendar,
   Check,
   CheckCircle2,
+  Download,
   ExternalLink,
   FileSpreadsheet,
   Inbox,
@@ -22,11 +23,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AppUserSession,
   LocalWorkspaceState,
   NavView,
   Priority,
   QuarantinedRow,
   SortOption,
+  SpreadsheetMeta,
   SyncException,
   SyncSummary,
   Task,
@@ -49,18 +52,28 @@ import {
   getPendingMutationStats,
 } from './lib/syncEngine';
 import {
+  buildUserWorkspaceScopeKey,
   EMPTY_WORKSPACE_STATE,
+  loadAuthConnectionPrefs,
   loadWorkspaceState,
+  saveAuthConnectionPrefs,
   saveWorkspaceState,
 } from './lib/storage';
 import {
   checkDuplicateActiveTitle,
   getTodayDateString,
 } from './lib/validation';
+import {
+  AppAuthError,
+  logoutAppSession,
+  verifyAppSession,
+} from './lib/appAuthApi';
+import { downloadProjectPlanMarkdown } from './lib/exportPlanMarkdown';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { TaskFormModal } from './components/TaskFormModal';
 import { QuarantineView } from './components/QuarantineView';
+import { UserLoginGate } from './components/UserLoginGate';
 
 type PendingDialog =
   | { kind: 'create-sheet'; isRecreate: boolean }
@@ -108,6 +121,15 @@ export default function App() {
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
+  // App-level authentication verified against ${StudentId}_users (token kept strictly in memory)
+  const [appUser, setAppUser] = useState<AppUserSession | null>(null);
+  const [appSessionToken, setAppSessionToken] = useState<string | null>(null);
+  const [studentIdPref, setStudentIdPref] = useState<string>(
+    (import.meta.env.VITE_STUDENT_ID as string | undefined)?.trim() ?? ''
+  );
+  const [preferredSpreadsheet, setPreferredSpreadsheet] =
+    useState<SpreadsheetMeta | null>(null);
+
   const [workspace, setWorkspace] = useState<LocalWorkspaceState>(
     EMPTY_WORKSPACE_STATE
   );
@@ -136,6 +158,14 @@ export default function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const userEmail = user?.email ?? '';
+  const workspaceScopeKey = useMemo(() => {
+    if (!appUser) return '';
+    return buildUserWorkspaceScopeKey({
+      spreadsheetId: appUser.spreadsheetId,
+      studentId: appUser.studentId,
+      username: appUser.username,
+    });
+  }, [appUser]);
   const today = getTodayDateString();
 
   const showToast = useCallback(
@@ -186,7 +216,9 @@ export default function App() {
         setUser(signedInUser);
         setAccessToken(token);
         if (signedInUser.email) {
-          setWorkspace(loadWorkspaceState(signedInUser.email));
+          const prefs = loadAuthConnectionPrefs(signedInUser.email);
+          setStudentIdPref(prefs.studentId);
+          setPreferredSpreadsheet(prefs.spreadsheet);
         }
         setAuthReady(true);
       },
@@ -194,8 +226,13 @@ export default function App() {
         setUser(existingUser);
         setAccessToken(null);
         if (existingUser?.email) {
-          setWorkspace(loadWorkspaceState(existingUser.email));
+          const prefs = loadAuthConnectionPrefs(existingUser.email);
+          setStudentIdPref(prefs.studentId);
+          setPreferredSpreadsheet(prefs.spreadsheet);
         } else {
+          setAppUser(null);
+          setAppSessionToken(null);
+          setPreferredSpreadsheet(null);
           setWorkspace(EMPTY_WORKSPACE_STATE);
         }
         setAuthReady(true);
@@ -204,18 +241,18 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Persist workspace to localStorage on change
+  // Persist workspace to localStorage scoped strictly by authenticated app user
   const updateWorkspace = useCallback(
     (updater: (prev: LocalWorkspaceState) => LocalWorkspaceState) => {
       setWorkspace((prev) => {
         const next = updater(prev);
-        if (userEmail) {
-          saveWorkspaceState(userEmail, next);
+        if (workspaceScopeKey) {
+          saveWorkspaceState(workspaceScopeKey, next);
         }
         return next;
       });
     },
-    [userEmail]
+    [workspaceScopeKey]
   );
 
   const handleApiError = useCallback(
@@ -254,8 +291,9 @@ export default function App() {
             : prev
         );
         if (result.user.email) {
-          const loaded = loadWorkspaceState(result.user.email);
-          setWorkspace(loaded);
+          const prefs = loadAuthConnectionPrefs(result.user.email);
+          setStudentIdPref(prefs.studentId);
+          setPreferredSpreadsheet(prefs.spreadsheet);
           showToast('success', `已連線 Google 帳號：${result.user.email}`);
         }
       }
@@ -271,16 +309,100 @@ export default function App() {
     }
   };
 
-  const handleLogout = async () => {
-    await logout();
-    setUser(null);
-    setAccessToken(null);
+  const handleAppUserLogout = async () => {
+    if (appSessionToken) {
+      try {
+        await logoutAppSession(appSessionToken);
+      } catch {
+        // Ignore network errors on logout; clear client memory state unconditionally
+      }
+    }
+    setAppUser(null);
+    setAppSessionToken(null);
     setWorkspace(EMPTY_WORKSPACE_STATE);
     setSyncException(null);
     setLastSyncSummary(null);
     setActiveView('active');
-    showToast('info', '已登出 Google 帳號。');
+    setSelectedCategory('ALL');
+    setSearchQuery('');
+    showToast('info', '已登出使用者帳號，請重新登入以存取待辦事項。');
   };
+
+  const handleLogout = async () => {
+    if (appSessionToken) {
+      try {
+        await logoutAppSession(appSessionToken);
+      } catch {
+        // Ignore network errors on logout
+      }
+    }
+    await logout();
+    setUser(null);
+    setAccessToken(null);
+    setAppUser(null);
+    setAppSessionToken(null);
+    setPreferredSpreadsheet(null);
+    setWorkspace(EMPTY_WORKSPACE_STATE);
+    setSyncException(null);
+    setLastSyncSummary(null);
+    setActiveView('active');
+    showToast('info', '已中斷 Google 帳號連線。');
+  };
+
+  const handleConnectionChange = useCallback(
+    (nextStudentId: string, nextSpreadsheet: SpreadsheetMeta | null) => {
+      setStudentIdPref(nextStudentId);
+      setPreferredSpreadsheet(nextSpreadsheet);
+      if (userEmail) {
+        saveAuthConnectionPrefs(userEmail, {
+          studentId: nextStudentId,
+          spreadsheet: nextSpreadsheet,
+        });
+      }
+    },
+    [userEmail]
+  );
+
+  const handleAppAuthenticated = useCallback(
+    (params: {
+      sessionToken: string;
+      appUser: AppUserSession;
+      spreadsheet: SpreadsheetMeta;
+      studentId: string;
+    }) => {
+      setAppSessionToken(params.sessionToken);
+      setAppUser(params.appUser);
+      setStudentIdPref(params.studentId);
+      setPreferredSpreadsheet(params.spreadsheet);
+
+      if (userEmail) {
+        saveAuthConnectionPrefs(userEmail, {
+          studentId: params.studentId,
+          spreadsheet: params.spreadsheet,
+        });
+      }
+
+      const scopeKey = buildUserWorkspaceScopeKey({
+        spreadsheetId: params.spreadsheet.spreadsheetId,
+        studentId: params.studentId,
+        username: params.appUser.username,
+      });
+      const loaded = loadWorkspaceState(scopeKey);
+      const hydrated: LocalWorkspaceState = {
+        ...loaded,
+        spreadsheet: params.spreadsheet,
+      };
+      setWorkspace(hydrated);
+      saveWorkspaceState(scopeKey, hydrated);
+      setSyncException(null);
+      setLastSyncSummary(null);
+      showToast(
+        'success',
+        `歡迎回來，${params.appUser.displayName}（已通過 ${params.appUser.usersTabTitle} 驗證）。`
+      );
+    },
+    [showToast, userEmail]
+  );
 
   // Run actual Last-Write-Wins sync with Google Sheets
   const performSyncNow = useCallback(
@@ -313,6 +435,11 @@ export default function App() {
         return;
       }
 
+      if (!appSessionToken || !appUser) {
+        showToast('error', '請先登入驗證帳號後再進行同步。');
+        return;
+      }
+
       if (!targetState.spreadsheet) {
         setPendingDialog({ kind: 'create-sheet', isRecreate: false });
         return;
@@ -322,6 +449,9 @@ export default function App() {
       setSyncException(null);
 
       try {
+        // Verify active app session token on the server before syncing with Google Sheets
+        await verifyAppSession(appSessionToken);
+
         const result = await executeLastWriteWinsSync({
           accessToken: token,
           spreadsheet: targetState.spreadsheet,
@@ -372,12 +502,27 @@ export default function App() {
             : '同步完成，目前本機與 Google 試算表資料完全一致。'
         );
       } catch (err) {
-        handleApiError(err);
+        if (err instanceof AppAuthError && err.status === 401) {
+          setAppUser(null);
+          setAppSessionToken(null);
+          showToast('error', '登入工作階段已逾期，請重新登入。');
+        } else {
+          handleApiError(err);
+        }
       } finally {
         setIsSyncing(false);
       }
     },
-    [accessToken, handleApiError, isOnline, showToast, updateWorkspace, workspace]
+    [
+      accessToken,
+      appSessionToken,
+      appUser,
+      handleApiError,
+      isOnline,
+      showToast,
+      updateWorkspace,
+      workspace,
+    ]
   );
 
   // Trigger manual sync button click (prompts confirmation if writes/deletes will happen)
@@ -437,7 +582,19 @@ export default function App() {
 
     setIsSheetBusy(true);
     try {
-      const meta = await createStandardSpreadsheet(token);
+      const targetStudentId = appUser?.studentId || studentIdPref || undefined;
+      const meta = await createStandardSpreadsheet(
+        token,
+        'SheetTask 待辦事項清單',
+        targetStudentId
+      );
+      if (userEmail) {
+        saveAuthConnectionPrefs(userEmail, {
+          studentId: targetStudentId ?? '',
+          spreadsheet: meta,
+        });
+      }
+      setPreferredSpreadsheet(meta);
       updateWorkspace((prev) => ({
         ...prev,
         spreadsheet: meta,
@@ -768,9 +925,20 @@ export default function App() {
             <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
               SheetTask
             </span>
-            <span className="hidden text-sm text-slate-500 sm:inline whitespace-nowrap">
-              Google Sheets 專屬待辦事項工作區
-            </span>
+            <button
+              type="button"
+              onClick={() => {
+                downloadProjectPlanMarkdown({
+                  studentId: studentIdPref,
+                  spreadsheet: preferredSpreadsheet,
+                });
+                showToast('success', '已開始下載計畫案 Markdown 檔案（UTF-8）。');
+              }}
+              className="inline-flex h-10 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              <Download className="h-4 w-4" />
+              <span>下載計畫案 (.md)</span>
+            </button>
           </div>
         </header>
 
@@ -781,14 +949,18 @@ export default function App() {
                 把待辦清單直接存進您的 Google 試算表，每一個例外都有清楚防線
               </h1>
               <p className="mt-5 max-w-2xl text-base leading-relaxed text-slate-600">
-                登入 Google 帳號後，SheetTask 會自動為您建立一份標準結構的 Google 試算表。支援離線本機暫存、手動確認同步、軟刪除回收桶與實體永久移除，以及外部手動編輯衝突時的最後更新時間自動合併與異常列隔離。
+                先連線 Google 試算表後，系統將以試算表的{' '}
+                <code className="font-mono text-sm font-medium text-slate-900">
+                  {'${StudentId}_users'}
+                </code>{' '}
+                分頁進行使用者身份驗證，僅限已登入的使用者可使用待辦事項清單。
               </p>
 
               <div className="mt-8 flex flex-col items-start gap-4">
                 <GoogleSignInButton
                   onClick={handleLogin}
                   disabled={isLoggingIn}
-                  label={isLoggingIn ? '正在連線 Google...' : '使用 Google 帳號登入'}
+                  label={isLoggingIn ? '正在連線 Google...' : '連線 Google 試算表'}
                 />
                 {authError && (
                   <p className="flex items-start gap-2 text-sm text-red-700">
@@ -854,6 +1026,23 @@ export default function App() {
           </div>
         </main>
       </div>
+    );
+  }
+
+  // Hard authentication gate: ONLY users verified against ${StudentId}_users can access the to-do app
+  if (!appUser || !appSessionToken) {
+    return (
+      <UserLoginGate
+        googleEmail={user.email ?? ''}
+        googleAccessToken={accessToken}
+        isLoggingInGoogle={isLoggingIn}
+        initialStudentId={studentIdPref}
+        initialSpreadsheet={preferredSpreadsheet}
+        onReauthGoogle={handleLogin}
+        onDisconnectGoogle={handleLogout}
+        onConnectionChange={handleConnectionChange}
+        onAuthenticated={handleAppAuthenticated}
+      />
     );
   }
 
@@ -1021,24 +1210,58 @@ export default function App() {
               <ExternalLink className="h-3 w-3" />
             </a>
           )}
+          <div className="pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                downloadProjectPlanMarkdown({
+                  studentId: appUser.studentId,
+                  appUser,
+                  spreadsheet: workspace.spreadsheet,
+                  tasks: workspace.tasks,
+                  quarantinedRows: workspace.quarantinedRows,
+                  lastSyncedAt: workspace.lastSyncedAt,
+                });
+                showToast('success', '已下載完整計畫案 Markdown 檔案（UTF-8）。');
+              }}
+              className="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>下載計畫案 (.md)</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2 border-t border-slate-200 pt-3">
-          <div className="min-w-0">
-            <p className="truncate text-xs font-medium text-slate-800">
-              {user.displayName || 'Google 使用者'}
-            </p>
-            <p className="truncate text-xs text-slate-500">{user.email}</p>
+        <div className="space-y-2.5 border-t border-slate-200 pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-semibold text-slate-900">
+                {appUser.displayName}
+              </p>
+              <p className="truncate font-mono text-[11px] text-slate-500">
+                @{appUser.username} · {appUser.usersTabTitle}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleAppUserLogout()}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900"
+              title="登出使用者"
+              aria-label="登出使用者"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900"
-            title="登出帳號"
-            aria-label="登出帳號"
-          >
-            <LogOut className="h-4 w-4" />
-          </button>
+          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+            <span className="truncate">{user.email}</span>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="shrink-0 font-medium text-slate-600 hover:text-slate-900 hover:underline"
+            >
+              中斷連線
+            </button>
+          </div>
         </div>
       </div>
     </div>
