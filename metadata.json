@@ -1,0 +1,6 @@
+{
+  "name": "SheetTask — Google Sheets 待辦事項清單",
+  "description": "串接 Google Sheets API 的嚴謹待辦事項管理工具，支援自動建立試算表、回收桶與永久刪除、離線暫存手動同步、最後更新時間自動合併與異常資料隔離。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
